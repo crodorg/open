@@ -1,0 +1,521 @@
+#!/bin/sh
+# run — regression tests for open: dry runs (-n: print the action, launch
+# nothing) against fixtures, a local HTTP server and pty setups, then real
+# launches with fake apps and the web-file sandbox. FAST=1 skips the timeout
+# cases (~30 s). Exit 0 = all pass. Needs python3, script (util-linux), file,
+# bwrap, tmux.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+OPEN=${OPEN:-$here/../open-test}
+export OPEN_RULES=${OPEN_RULES:-$here/../rules}
+t=$(mktemp -d)
+srv=
+trap 'kill $srv 2>/dev/null; rm -rf "$t"' EXIT INT TERM
+export OPENER_TMPDIR="$t/tmp" NOTIFY_CMD=true DISPLAY="${DISPLAY:-:0}"
+export BROWSER=firefox TEXT_EDITOR=vis PDF_VIEWER=zathura IMAGE_VIEWER=nsxiv
+export MEDIA_PLAYER=mpv FILE_MANAGER=nnn OFFICE_APP=libreoffice
+export CLIP_CMD="$t/clip"
+unset OPEN_WEB_ALLOW OPEN_MAX_FETCH YTDL_SITES http_proxy https_proxy all_proxy
+pass=0 fail=0
+
+check() {   # check NAME GLOB OUTPUT — OUTPUT must match the case pattern GLOB
+	case $3 in
+	$2) pass=$((pass + 1)) ;;
+	*)  fail=$((fail + 1))
+	    printf 'FAIL %s\n  want: %s\n  got:  %s\n' "$1" "$2" "$3" ;;
+	esac
+}
+o() { "$OPEN" -n "$@" </dev/null 2>&1; }   # no tty: the GUI-launch path
+enc() { python3 -c 'import sys, urllib.parse; print("open:" + urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+
+# --- fixtures ---------------------------------------------------------------
+mkdir "$t/www"
+python3 - "$t" <<'PY'
+import sys, zlib, struct, os, zipfile, io
+t = sys.argv[1]
+def chunk(k, d): return struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)) \
+    + chunk(b"IDAT", zlib.compress(b"\x00\x00")) + chunk(b"IEND", b"")
+zipb = b"PK\x05\x06" + b"\x00" * 18
+def zipof(entries):
+    z = io.BytesIO()
+    with zipfile.ZipFile(z, "w") as zf:
+        for n, b in entries: zf.writestr(zipfile.ZipInfo(n) if n == "mimetype" else n, b)
+    return z.getvalue()
+files = {
+    "a.txt": b"hello\n", "new.md": b"", "img.png": png, "x.zip": zipb, "x.cbz": zipb,
+    "doc.pdf": b"%PDF-1.4\n%%EOF\n", "pic.svg": b'<svg xmlns="http://www.w3.org/2000/svg"></svg>\n',
+    "page.html": b"<!DOCTYPE html><html><body>hi</body></html>\n",
+    "t.torrent": b"d8:announce3:foo4:infod4:name1:xee", "file.c": b"int main(void) { return 0; }\n",
+    "a+b c.txt": b"plus\n", "blob.bin": b"\x7fOPQ" + bytes([200, 3, 250, 17, 0, 9, 130, 77] * 60),
+}
+for n, b in files.items():
+    open(os.path.join(t, n), "wb").write(b)
+os.mkdir(os.path.join(t, "dir"))
+www = {   # served as application/octet-stream: file(1) decides
+    "doc.pdf": files["doc.pdf"], "pic.png": png, "x.zip": zipb, "x.torrent": files["t.torrent"],
+    "x.ps": b"%!PS-Adobe-3.0\n%%EOF\n", "x.m3u": b"#EXTM3U\n#EXTINF:1,x\nhttp://a/b.mp3\n",
+    "x.odt": zipof([("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", "<x/>")]),
+    "real.cbz": zipof([("p1.png", png)]), "fake.cbz": b"%!PS-Adobe-3.0\n%%EOF\n",
+    "a.mp3": b"ID3\x03\x00\x00\x00\x00\x00\x00" + (b"\xff\xfb\x90\x64" + b"\x00" * 413) * 4,
+    "w.txt": b"web text\n", "pic.svg": files["pic.svg"],
+}
+for n, b in www.items():
+    open(os.path.join(t, "www", n), "wb").write(b)
+PY
+
+# --- local files --------------------------------------------------------------
+check text      "term-tmux(vis:a.txt) vis -- $t/a.txt"        "$(o "$t/a.txt")"
+check empty     "term-tmux(vis:new.md) vis -- $t/new.md"      "$(o "$t/new.md")"
+check png       "start nsxiv $t/img.png"           "$(o "$t/img.png")"
+check pdf       "start zathura $t/doc.pdf"         "$(o "$t/doc.pdf")"
+check cbz       "start zathura $t/x.cbz"           "$(o "$t/x.cbz")"
+check zip       "term-tmux(archive-list:x.zip) archive-list $t/x.zip" "$(o "$t/x.zip")"
+check svg       "client firefox $t/pic.svg"        "$(o "$t/pic.svg")"
+check html      "client firefox $t/page.html"      "$(o "$t/page.html")"
+check torrent   "run torrent add $t/t.torrent"     "$(o "$t/t.torrent")"
+check dir       "term-tmux(nnn:dir) nnn $t/dir"    "$(o "$t/dir")"
+check rel       "term-tmux(vis:a.txt) vis -- $t/a.txt"        "$(cd "$t/dir" && o ../a.txt)"
+check rel-d     "term-tmux(vis:a.txt) vis -- $t/a.txt"        "$(o -d "$t" a.txt)"
+check line-ref  "term-tmux(vis:file.c) vis +12 -- $t/file.c"  "$(o "$t/file.c:12")"
+check line-col  "term-tmux(vis:file.c) vis +12 -- $t/file.c"  "$(o "$t/file.c:12:3")"
+check no-file   "*not found: $t/nope.c:12*"        "$(o "$t/nope.c:12")"
+check version   "*not found: 2024.01.15.01*"       "$(o 2024.01.15.01)"
+check ipv4      "client firefox https://127.0.0.1" "$(o 127.0.0.1)"
+check file-plus "term-tmux(vis:a+b c.txt) vis -- $t/a+b c.txt" "$(o "file://$t/a+b%20c.txt")"
+check file-local "term-tmux(vis:a.txt) vis -- $t/a.txt"  "$(o "file://localhost$t/a.txt")"
+check file-host "*file:// URL for another host: elsewhere.org*" "$(o "file://elsewhere.org$t/a.txt")"
+check quoted    "term-tmux(vis:a+b c.txt) vis -- $t/a+b c.txt" "$(o "'$t/a+b c.txt'")"
+check escaped   "term-tmux(vis:a+b c.txt) vis -- $t/a+b c.txt" "$(o "$t/a+b\\ c.txt")"
+check tilde     "term-tmux(vis:a.txt) vis -- $t/a.txt"         "$(HOME=$t o '~/a.txt')"
+check magnet    "run torrent add magnet:?xt=urn:btih:abc"  "$(o 'magnet:?xt=urn:btih:abc')"
+check no-handler "*no handler for MIME type: application/octet-stream*" "$(o "$t/blob.bin")"
+check two-args  "*pass one target only*"           "$(o a b)"
+check no-input  "*no input*"                       "$(CLIP_CMD=false o)"
+check verbose   "*rules:[0-9]*"                    "$("$OPEN" -n -v "$t/a.txt" </dev/null 2>&1 >/dev/null)"
+check gui       "start pcmanfm $t"                 "$(FILE_MANAGER_GUI=pcmanfm o -g "$t/a.txt")"
+check gui-dir   "start pcmanfm $t/dir"             "$(FILE_MANAGER_GUI=pcmanfm o -g "$t/dir")"
+
+# video sites: the host decides, never a substring of the URL; ext from the path only
+yo=mpv id=-aB3_678901 y=https://www.youtube.com
+for u in "$y/watch?v=$id" "$y/watch?app=x&v=$id&t=5" "https://youtu.be/$id?t=5" "$y/shorts/$id" "$y/live/$id" \
+	"https://m.youtube.com/watch?v=$id" "https://youtu.be/watch?v=$id" \
+	"$y/watch?v=$id&list=PL1"; do
+	check "yt $u"       "start $yo $u"           "$(o "$u")"
+done
+for u in "$y/watch?v=x" "$y/" "$y/@name" "$y/@name/videos" "$y/playlist?list=PL1" "$y/channel/UC$id$id" "$y/results?search_query=a" "$y/@name/community" "$y/c/name" "$y/playlist?list=a/b" "https://youtu.be/x" \
+	"$y/embed/videoseries?list=PL1" "https://studio.youtube.com/channel/UC$id$id"; do
+	check "yt-page $u"  "client firefox $u"      "$(o "$u")"
+done
+w=https://www.twitch.tv
+for u in "$w/ann_tv" "https://twitch.tv/Ann/?x=1" "https://m.twitch.tv/directory2"; do
+	check "twitch $u"      "start $yo $u"      "$(o "$u")"
+done
+for u in "$w/videos/123" "$w/ann/clip/x" "https://clips.twitch.tv/x" "$w/ab"; do
+	check "twitch-mpv $u"  "start mpv $u"      "$(o "$u")"
+done
+for u in "$w" "$w/" "$w/?x" "$w/directory" "$w/directory/category/x" "$w/settings?a=b"; do
+	check "twitch-page $u" "client firefox $u" "$(o "$u")"
+done
+check yt-sites  "start mpv https://artist.bandcamp.com/t/x" \
+	"$(YTDL_SITES='x.com bandcamp.com' o 'https://artist.bandcamp.com/t/x')"
+check host-ext  "client firefox https://example.mov"          "$(o 'https://example.mov')"
+
+printf '#!/bin/sh\nprintf "  \\n\\n%%s\\nsecond line\\n" "%s"\n' "$t/a.txt" > "$t/clip"
+chmod +x "$t/clip"
+check clip-1st  "term-tmux(vis:a.txt) vis -- $t/a.txt"        "$(o)"
+printf '#!/bin/sh\n[ "$3" = primary ] && echo "%s"\n' "$t/img.png" > "$t/clip2"
+chmod +x "$t/clip2"
+check clip-prim "start nsxiv $t/img.png"           "$(CLIP_CMD=$t/clip2 o)"
+check stdin     "start nsxiv $t/img.png"           "$(echo "$t/img.png" | "$OPEN" -n 2>&1)"
+
+# --- mailto: only plain keys reach aerc, no line break in a header -------------
+m() { o "$1" | sed 's/^term-tmux(aerc) aerc -I //'; }
+check mt-template "mailto:a@b.c?subject=hi"   "$(m 'mailto:a@b.c?subject=hi&template=../../Downloads/x')"
+check mt-enc-key  "mailto:a@b.c?body=b"       "$(m 'mailto:a@b.c?%74emplate=x&body=b')"
+check mt-enc-key2 "mailto:a@b.c"              "$(m 'mailto:a@b.c?templat%65=x')"
+check mt-upper    "mailto:a@b.c"              "$(m 'mailto:a@b.c?TEMPLATE=x')"
+check mt-plus-key "mailto:a@b.c"              "$(m 'mailto:a@b.c?temp+late=x')"
+check mt-account  "mailto:a@b.c?cc=d@e.f"     "$(m 'mailto:a@b.c?account=gmail&cc=d@e.f')"
+check mt-semi     "mailto:a@b.c"              "$(m 'mailto:a@b.c?subject=x;template=y')"
+check mt-keep     "mailto:a@b.c?subject=Hi%20there&body=line%0Atwo&in-reply-to=%3Cid%40x%3E&bcc=z@y.x" \
+	"$(m 'MAILTO:a@b.c?subject=Hi%20there&body=line%0Atwo&in-reply-to=%3Cid%40x%3E&bcc=z@y.x')"
+check mt-plain    "mailto:a@b.c"              "$(m 'mailto:a@b.c')"
+check mt-to-key   "mailto:?to=a@b.c&subject=s" "$(m 'mailto:?to=a@b.c&subject=s')"
+check mt-fragment "mailto:a@b.c?subject=x#y"  "$(m 'mailto:a@b.c?subject=x#y&template=t')"
+check mt-crlf-addr "*line break in the address*" "$(m 'mailto:a@b.c%0D%0Abcc:x@y.z')"
+check mt-crlf-subj "*line break in subject*"  "$(m 'mailto:a@b.c?subject=hi%0abcc:%20x@y.z')"
+check mt-crlf-cc   "*line break in cc*"       "$(m 'mailto:a@b.c?cc=d@e.f%0d')"
+
+# --- terminal detection -----------------------------------------------------------
+# dwm-like: setsid, a live tty on stdin/stdout that is not our controlling tty
+leak=$(python3 - "$OPEN" "$t/a.txt" <<'PY'
+import os, pty, subprocess, sys, select
+m, s = pty.openpty()
+subprocess.run(["setsid", "-w", sys.argv[1], "-n", sys.argv[2]], stdin=s, stdout=s, stderr=s)
+os.close(s)
+out = b""
+while select.select([m], [], [], 0.5)[0]:
+    try: d = os.read(m, 4096)
+    except OSError: break
+    if not d: break
+    out += d
+print(out.decode().strip())
+PY
+)
+check tty-leaked "term-tmux(vis:a.txt) vis -- $t/a.txt" "$leak"
+here_=$(script -qec "$OPEN -n $t/a.txt" /dev/null | tr -d '\r')
+check tty-foreground "term-here vis -- $t/a.txt" "$here_"
+bgd=$(script -qec "$OPEN -n $t/a.txt & wait" /dev/null | tr -d '\r')
+check tty-background "term-tmux(vis:a.txt) vis -- $t/a.txt" "$bgd"
+
+# --- remote ---------------------------------------------------------------------------
+P=$((20000 + $$ % 20000)); Q=$((P + 1)); R=$((P + 2))
+log=$t/srv.log lan=$t/lan.log
+python3 - "$P" "$Q" "$log" "$lan" "$t/www" <<'PY' &
+import sys, os, socket, threading, time
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+P, Q, log, lan, www = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def log_message(self, fmt, *a):
+        open(log, "a").write((fmt % a) + "\n")
+    def reply(self, body, ctype, extra=(), code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in extra: self.send_header(k, v)
+        self.end_headers()
+        if self.command == "GET": self.wfile.write(body)
+    def redirect(self, to):
+        self.send_response(302); self.send_header("Location", to)
+        self.send_header("Content-Length", "0"); self.end_headers()
+    def route(self):
+        p = self.path   # /dl/x is /x: a word that makes open ask the server first
+        if p.startswith("/dl/"): p = p[3:]
+        if p == "/t.txt": return self.reply(b"remote text\n", "text/plain")
+        if p == "/g[1-2].txt": return self.reply(b"glob\n", "text/plain")
+        if p == "/my%20doc.txt": return self.reply(b"spaced\n", "text/plain")
+        if p == "/attach": return self.reply(b"%PDF-1.4\n%%EOF\n", "application/octet-stream",
+                                             [("Content-Disposition", 'attachment; filename="report.pdf"')])
+        if p == "/attach-bad": return self.reply(b"x\n", "text/plain",
+                                             [("Content-Disposition", 'attachment; filename="../.profile"')])
+        if p == "/page.html": return self.reply(b"<html></html>", "text/html")
+        if p == "/hostile":
+            if self.command == "HEAD": return self.reply(b"", "text/plain", code=405)
+            return self.reply(b"<!DOCTYPE html><html><body>x</body></html>\n", "text/html")
+        if p.startswith("/video.mp4"): return self.reply(b"\0" * 64, "application/octet-stream")
+        if p == "/blob.bin": return self.reply(b"\x7fOPQ" + bytes([200, 3, 250, 17, 0, 9, 130, 77] * 60), "application/octet-stream")
+        if p == "/huge.iso":   # HEAD only says 300 MiB; a GET would be logged
+            self.send_response(200); self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "314572800"); self.end_headers(); return
+        if p == "/nolen":      # no Content-Length: only the byte count stops it
+            self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers()
+            if self.command == "GET": self.wfile.write(b"x" * 5000)
+            return
+        if p == "/redir302":   # the redirect claims a huge body; the target is small
+            self.send_response(302); self.send_header("Location", "/t.txt")
+            self.send_header("Content-Length", "999999999"); self.end_headers(); return
+        if p == "/redir-lan": return self.redirect("http://127.0.0.2:%d/t.txt" % P)
+        if p == "/redir-rel": return self.redirect("t.txt")
+        if p == "/stall":
+            if self.command == "HEAD": return self.reply(b"", "text/plain")
+            self.send_response(200); self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "100000"); self.end_headers()
+            self.wfile.write(b"0123456789"); self.wfile.flush(); time.sleep(60); return
+        f = os.path.join(www, p.lstrip("/"))
+        if "/" not in p.lstrip("/") and os.path.isfile(f):
+            return self.reply(open(f, "rb").read(), "application/octet-stream")
+        self.reply(b"nope", "text/plain", code=404)
+    do_GET = do_HEAD = route
+def silent():
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", Q)); s.listen(8)
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=lambda c=c: time.sleep(60), daemon=True).start()
+def lanhost():   # 127.0.0.2:P: counts every accept, answers any GET
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.2", P)); s.listen(8)
+    while True:
+        c, _ = s.accept()
+        open(lan, "a").write("accept\n")
+        try:
+            c.settimeout(2); c.recv(4096)
+            c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nlan text\n")
+        except OSError: pass
+        c.close()
+threading.Thread(target=silent, daemon=True).start()
+threading.Thread(target=lanhost, daemon=True).start()
+ThreadingHTTPServer(("127.0.0.1", P), H).serve_forever()
+PY
+srv=$!
+i=0
+while ! python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $P), 1)" 2>/dev/null && [ $i -lt 50 ]; do
+	sleep 0.1; i=$((i + 1))
+done
+u=http://127.0.0.1:$P
+lanc() { [ -f "$lan" ] && wc -l < "$lan" | tr -d ' ' || echo 0; }
+
+check dl-text     "term-tmux(vis:t.txt) vis -- $t/tmp/dl.*/t.txt"       "$(o "$u/t.txt")"
+check dl-name     "term-tmux(vis:my doc.txt) vis -- $t/tmp/dl.*/my doc.txt"  "$(o "$u/my%20doc.txt")"
+check dl-disp     "start zathura $t/tmp/dl.*/report.pdf"     "$(o "$u/dl/attach")"
+check dl-disp-bad "term-tmux(vis:payload) vis -- $t/tmp/dl.*/payload" "$(o "$u/dl/attach-bad")"
+check dl-glob     "term-tmux(vis:g\[1-2\].txt) vis -- $t/tmp/dl.*/g\[1-2\].txt" "$(o "$u/g[1-2].txt")"
+check dl-glob-once "1" "$(grep -c '"GET /g\[1-2\].txt' "$log")"
+check page        "client firefox $u/page.html"              "$(o "$u/page.html")"
+check hostile     "client firefox $u/dl/hostile"                "$(o "$u/dl/hostile")"
+# a plain page goes to the browser with no request at all
+for p in "" /wiki/Plan_9 /viewtopic.php?t=1 /a.b/story /read-a-file-in-c "/s?q=x#top"; do
+	check "plain $p" "client firefox $u/plain$p"           "$(o "$u/plain$p")"
+done
+check plain-web   "client firefox $u/plain/x"                "$(OPEN_WEB_ALLOW=127.0.0.1/32 o "$(enc "$u/plain/x")")"
+check plain-quiet "" "$(grep '/plain' "$log" || :)"
+for p in /pdf/1706.03762 /x?format=pdf /download /files/12 /raw/x /attachments/9; do
+	o "$u/ask$p" >/dev/null
+	check "asks $p" "?*" "$(grep -F "HEAD /ask$p " "$log")"
+done
+check ext-query   "start mpv $u/video.mp4?tok=1"             "$(o "$u/video.mp4?tok=1")"
+check host-port   "client firefox https://127.0.0.1:$P/t.txt" "$(o "127.0.0.1:$P/t.txt")"
+check localhost   "client firefox https://localhost:$P/page.html" "$(o "localhost:$P/page.html" | tail -n 1)"
+check refused     "client firefox http://127.0.0.1:$R/x.txt" "$(o "http://127.0.0.1:$R/x.txt")"
+check dns-fail    "client firefox https://nonexistent.invalid:8080" "$(o nonexistent.invalid:8080)"
+check 404         "client firefox $u/missing.txt"            "$(o "$u/missing.txt" | tail -n 1)"
+check yt-substr   "client firefox $u/page.html?r=youtube.com/watch" "$(o "$u/page.html?r=youtube.com/watch")"
+check dl-unknown  "client firefox $u/blob.bin"               "$(o "$u/blob.bin")"
+check huge        "client firefox $u/huge.iso"               "$(o "$u/huge.iso")"
+check huge-no-get "" "$(grep '"GET /huge.iso' "$log" || :)"
+check redir-len   "term-tmux(vis:t.txt) vis -- $t/tmp/dl.*/t.txt" "$(o "$u/dl/redir302")"
+check size-cap    "client firefox $u/dl/nolen"  "$(OPEN_MAX_FETCH=1000 o "$u/dl/nolen")"
+check typed-odt   "start libreoffice $t/tmp/dl.*/x.odt"      "$(o "$u/x.odt")"
+check no-left     "" "$(ls "$t/tmp" | grep -v '^dl\.' || :)"
+# a download no action got is gone: count dirs before/after a refused one
+nd=$(ls "$t/tmp" | wc -l)
+o "$u/blob.bin" >/dev/null
+check dl-cleaned  "$nd" "$(ls "$t/tmp" | wc -l)"
+
+# the temp dir: a 0700 directory of ours, else refuse
+ln -s "$t/tmp" "$t/lnk"
+check tmp-link    "*unsafe temp dir*" "$(OPENER_TMPDIR=$t/lnk o "$u/t.txt")"
+mkdir -m 755 "$t/wide"
+check tmp-mode    "*unsafe temp dir*" "$(OPENER_TMPDIR=$t/wide o "$u/t.txt")"
+mkdir -m 700 "$t/sweep" "$t/sweep/dl.old" "$t/sweep/dl.new"
+touch -d '2 days ago' "$t/sweep/dl.old"
+OPENER_TMPDIR=$t/sweep o "$u/t.txt" >/dev/null
+check sweep       "dl.new" "$(ls "$t/sweep" | grep -e old -e new | tr '\n' ' ' | sed 's/ $//')"
+
+# --- open: links come from web pages -------------------------------------------------
+check open-noallow "*private address: 127.0.0.1*" "$(o "$(enc "$u/t.txt")")"
+export OPEN_WEB_ALLOW=127.0.0.1/32
+check open-http   "term-tmux(vis:t.txt)\[sandbox\] vis -- $t/tmp/dl.*/t.txt" "$(o "$(enc "$u/t.txt")")"
+check open-magnet "run torrent add magnet:?xt=urn:btih:abc"    "$(o 'open:magnet%3A%3Fxt%3Durn%3Abtih%3Aabc')"
+check open-mailto "term-tmux(aerc) aerc -I mailto:a@b.c"        "$(o 'open:mailto%3Aa%40b.c%3Ftemplate%3Dx')"
+check open-file   "*open: link without a URL*"         "$(o 'open:file%3A%2F%2F%2Fetc%2Fpasswd')"
+check open-path   "*open: link without a URL*"         "$(o 'open:%2Fetc%2Fpasswd')"
+check open-ftp    "*open: link without a URL*"         "$(o "$(enc "ftp://127.0.0.1:$P/t.txt")")"
+check open-nest   "*open: link without a URL*"         "$(o "$(enc "$(enc "$u/t.txt")")")"
+check open-gopher "*open: link without a URL*"         "$(o "open:gopher%3A%2F%2F127.0.0.1%3A$P%2F1GOPHERPROBE")"
+check open-ctrl   "*control characters*"               "$(o 'open:http%3A%2F%2Fx.org%2F%0Aevil')"
+check open-ctrl7f "*control characters*"               "$(o 'open:http%3A%2F%2Fx.org%2F%7Fevil')"
+check no-gopher   "" "$(grep GOPHERPROBE "$log" || :)"
+for h in 127.0.0.2 127.2 2130706434 0x7f.0.0.2 '[::ffff:127.0.0.2]' u@127.0.0.2 '[::1]' localhost; do
+	check "open-lan $h" "*private address*" "$(o "$(enc "http://$h:$P/t.txt")")"
+done
+check open-redir-lan "*private address: 127.0.0.2*"   "$(o "$(enc "$u/dl/redir-lan")")"
+check open-redir-rel "term-tmux(vis:t.txt)\[sandbox\] vis -- $t/tmp/dl.*/t.txt" "$(o "$(enc "$u/dl/redir-rel")")"
+check open-proxy  "term-tmux(vis:t.txt)\[sandbox\] vis -- $t/tmp/dl.*/t.txt" \
+	"$(http_proxy=http://127.0.0.2:$P HTTP_PROXY=http://127.0.0.2:$P all_proxy=http://127.0.0.2:$P o "$(enc "$u/t.txt")")"
+check lan-none    "0" "$(lanc)"   # no web link reached 127.0.0.2
+unset OPEN_WEB_ALLOW
+check typed-lan   "term-tmux(vis:t.txt) vis -- $t/tmp/dl.*/t.txt" "$(o "http://127.0.0.2:$P/t.txt")"
+check lan-typed   "2" "$(lanc)"   # its HEAD and its GET
+export OPEN_WEB_ALLOW=127.0.0.1/32
+
+# a web file: only the small viewers take it, sandboxed; the rest → the browser
+w() { o "$(enc "$u/$1")"; }
+for f in x.odt x.ps x.zip x.torrent x.m3u fake.cbz pic.svg; do
+	check "web $f" "client firefox $u/$f" "$(w "$f")"
+done
+check web-pdf     "start\[sandbox\] zathura $t/tmp/dl.*/doc.pdf" "$(w doc.pdf)"
+check web-png     "start\[sandbox\] nsxiv $t/tmp/dl.*/pic.png"   "$(w pic.png)"
+check web-txt     "term-tmux(vis:w.txt)\[sandbox\] vis -- $t/tmp/dl.*/w.txt" "$(w w.txt)"
+check web-cbz     "start\[sandbox\] zathura $t/tmp/dl.*/real.cbz" "$(w real.cbz)"
+check web-mp3     "start\[sandbox\] mpv --force-window=immediate $t/tmp/dl.*/a.mp3" "$(w a.mp3)"
+printf 'arg fetch $data\nplumb client firefox file://$file\n' > "$t/r.client"
+check web-client  "*a web file never opens as a file in firefox*" "$(OPEN_RULES=$t/r.client w w.txt)"
+check typed-svg   "client firefox $u/pic.svg" "$(o "$u/pic.svg")"
+check web-yt      "start $yo $y/watch?v=$id" \
+	"$(OPEN_WEB_ALLOW=0.0.0.0/0,::/0 o "$(enc "$y/watch?v=$id")")"
+check web-here    "term-here\[sandbox\] vis -- $t/tmp/dl.*/w.txt" \
+	"$(script -qec "$OPEN -n $(enc "$u/w.txt")" /dev/null | tr -d '\r')"
+printf 1 > "$t/tiocsti1"
+check tiocsti     "*TIOCSTI is on*" "$(OPENTEST_TIOCSTI=$t/tiocsti1 w w.txt)"
+check tiocsti-gone "*TIOCSTI is on*" "$(OPENTEST_TIOCSTI=$t/none w w.txt)"
+mkdir "$t/nobwrap"; ln -s "$(command -v file)" "$t/nobwrap/file"
+check bwrap-gone  "*bwrap is missing*" "$(PATH=$t/nobwrap "$OPEN" -n "$(enc "$u/doc.pdf")" </dev/null 2>&1)"
+check sandbox-argv "*--unshare-all*--tmpfs /tmp*--ro-bind $t/tmp/dl.* $t/tmp/dl.*-- zathura $t/tmp/dl.*/doc.pdf" \
+	"$("$OPEN" -n -v "$(enc "$u/doc.pdf")" </dev/null 2>&1 >/dev/null)"
+# nvim, sandboxed: bare and deaf to modelines; a local file gets the plain command
+check sandbox-nvim "*-- nvim --clean --cmd set nomodeline -- $t/tmp/dl.*/w.txt" \
+	"$(TEXT_EDITOR=nvim "$OPEN" -n -v "$(enc "$u/w.txt")" </dev/null 2>&1 >/dev/null)"
+loc=$(TEXT_EDITOR=nvim "$OPEN" -n -v "$t/a.txt" </dev/null 2>&1)
+check local-nvim  "*term-tmux(nvim:a.txt) nvim -- $t/a.txt" "$loc"
+check local-nvim-plain "0" "$(printf '%s\n' "$loc" | grep -c -e --clean -e sandbox)"
+# +LINE is the one argv slot where the editor runs Ex: digits only reach it
+check addr-digits "term-tmux(nvim:file.c) nvim +12 -- $t/file.c" "$(TEXT_EDITOR=nvim o "$t/file.c:12")"
+check addr-ex     "open: not found: $t/file.c:2|!id" "$(TEXT_EDITOR=nvim o "$t/file.c:2|!id")"
+check addr-plus   "open: not found: $t/file.c:+2"    "$(TEXT_EDITOR=nvim o "$t/file.c:+2")"
+for a in 1.1.1.1 2606:4700::1111 8.8.8.8; do
+	check "public $a" yes "$(OPEN_WEB_ALLOW= "$OPEN" public "$a")"
+done
+for a in 0.1.2.3 10.1.2.3 100.64.1.2 127.0.0.1 169.254.1.1 172.16.0.1 172.31.255.255 192.0.0.8 \
+	192.168.1.1 198.18.0.1 198.19.255.255 224.0.0.1 240.0.0.1 255.255.255.255 \
+	:: ::1 fc00::1 fd12::1 fe80::1 fec0::1 ff02::1 2001::1 2001:0:1::1 64:ff9b:1::1 \
+	::ffff:192.168.1.1 64:ff9b::7f00:1 64:ff9b::a00:1 2002:c0a8:101::1 2002:7f00:1::1 ::7f00:1; do
+	check "private $a" no "$(OPEN_WEB_ALLOW= "$OPEN" public "$a")"
+done
+check public-edge  "yes yes yes" "$(OPEN_WEB_ALLOW= "$OPEN" public 172.32.0.1) $(OPEN_WEB_ALLOW= "$OPEN" public 100.128.0.1) $(OPEN_WEB_ALLOW= "$OPEN" public 2002:808:808::1)"
+check allow-cidr   "yes no yes"  "$(OPEN_WEB_ALLOW=10.0.0.0/8 "$OPEN" public 10.9.9.9) $(OPEN_WEB_ALLOW=10.0.0.0/8 "$OPEN" public 192.168.1.1) $(OPEN_WEB_ALLOW='fd00::/8 10.0.0.1' "$OPEN" public fd12::1)"
+
+# --- real launches (no -n): the failure note, stderr kept small -------------------------
+printf '#!/bin/sh\necho "boom: no display" >&2\nexit 3\n' > "$t/fakefail"
+printf '#!/bin/sh\ni=0\nwhile [ $i -lt 3000 ]; do echo "noise line $i" >&2; i=$((i+1)); done\nsleep 2\n' > "$t/fakenoisy"
+chmod +x "$t/fakefail" "$t/fakenoisy"
+out=$(IMAGE_VIEWER=$t/fakefail "$OPEN" "$t/img.png" </dev/null 2>&1); rc=$?
+check bg-fail      "*fakefail' failed: boom: no display" "$out"
+check bg-fail-rc   1 "$rc"
+out=$(IMAGE_VIEWER=$t/nope "$OPEN" "$t/img.png" </dev/null 2>&1)
+check bg-missing   "*nope' failed: No such file or directory" "$out"
+s0=$(date +%s%N)
+out=$(OPENER_TMPDIR=$t/tmp2 IMAGE_VIEWER=$t/fakenoisy "$OPEN" "$t/img.png" </dev/null 2>&1); rc=$?
+s1=$(date +%s%N)
+check bg-noisy     "0:" "$rc:$out"
+check bg-noisy-fast yes "$( [ $(( (s1 - s0) / 1000000 )) -lt 1000 ] && echo yes)"
+check bg-noisy-tmp "" "$(ls -A "$t/tmp2" 2>/dev/null)"
+# A running browser takes the URL over its remote: no grace wait. fakebr is a
+# copy of sleep: running, it is "the browser"; launched with a file, it fails
+# at once, which only the grace wait catches.
+cp "$(command -v sleep)" "$t/fakebr"
+out=$(BROWSER=$t/fakebr "$OPEN" "$t/page.html" </dev/null 2>&1)
+check br-down      "*fakebr' failed*" "$out"
+"$t/fakebr" 30 & brpid=$!
+s0=$(date +%s%N)
+out=$(BROWSER=$t/fakebr "$OPEN" "$t/page.html" </dev/null 2>&1); rc=$?
+s1=$(date +%s%N)
+kill $brpid
+check br-up        "0:" "$rc:$out"
+check br-up-fast   "yes" "$( [ $(( (s1 - s0) / 1000000 )) -lt 300 ] && echo yes)"
+# A failure after open stopped waiting: the helper sends the note, once. No
+# note for a clean exit, nor for an exit OPEN_LATE s after the start (the end
+# of a session, no failed start). The cases run side by side, one wait.
+printf '#!/bin/sh\nprintf "NOTE %%s\\n" "$*" >> "$NOTES"\n' > "$t/notelog"
+printf '#!/bin/sh\nsleep "${D:-1}"\n[ "$MUTE" ] || echo "late: boom" >&2\nexit "${RC:-3}"\n' > "$t/fakelate"
+chmod +x "$t/notelog" "$t/fakelate"
+late() {   # late NAME FILE [VAR=VALUE…] — open's output and status; the notes land in $t/n.NAME
+	n=$1 f=$2; shift 2
+	env NOTIFY_CMD="$t/notelog" NOTES="$t/n.$n" IMAGE_VIEWER="$t/fakelate" "$@" "$OPEN" "$t/$f" </dev/null 2>&1
+	echo "$?"
+}
+check late-fail-rc  0 "$(late fail img.png)"
+check late-mute-rc  0 "$(late mute img.png MUTE=1)"
+check late-ok-rc    0 "$(late ok img.png RC=0)"
+check late-past-rc  0 "$(late past img.png D=2.5 OPEN_LATE=1)"
+check early-rc      "*fakefail' failed: boom: no display?1" "$(late early img.png IMAGE_VIEWER="$t/fakefail")"
+"$t/fakebr" 30 & brpid=$!
+check client-rc     0 "$(late client page.html BROWSER="$t/fakebr")"
+sleep 3.2
+kill $brpid
+check late-fail     "NOTE -a open open '$t/fakelate' failed: late: boom" "$(cat "$t/n.fail" 2>&1)"
+check late-mute     "NOTE -a open open '$t/fakelate' failed: exit status 3" "$(cat "$t/n.mute" 2>&1)"
+check late-ok       no "$([ -e "$t/n.ok" ] && echo yes || echo no)"
+check late-past     no "$([ -e "$t/n.past" ] && echo yes || echo no)"
+check early-once    "NOTE -a open open '$t/fakefail' failed: boom: no display" "$(cat "$t/n.early" 2>&1)"
+check client-fail   "NOTE -a open open '$t/fakebr' failed: *" "$(cat "$t/n.client" 2>&1)"
+check client-once   1 "$(grep -c '^NOTE ' "$t/n.client" 2>&1)"
+check no-tmux-open "*cannot run tmux-open: command not found*" "$(PATH=/usr/bin "$OPEN" "$t/a.txt" </dev/null 2>&1)"
+check run-status   "3" "$(printf "data is x\nplumb run sh -c 'exit 3'\n" > "$t/r.x"; OPEN_RULES=$t/r.x "$OPEN" x </dev/null; echo $?)"
+
+# --- the sandbox: a probe viewer reports what it can reach ------------------------------
+mkdir -p "$t/bin" "$t/home/.ssh" "$t/run/gnupg"
+echo canary > "$t/home/.ssh/canary"
+python3 - "$t" "$R" <<'PY' &
+import socket, sys, time
+t, R = sys.argv[1], int(sys.argv[2])
+keep = []
+for p in (t + "/run/gnupg/S.gpg-agent", t + "/run/pipewire-0", t + "/agent.sock"):
+    s = socket.socket(socket.AF_UNIX); s.bind(p); s.listen(4); keep.append(s)
+s = socket.socket(); s.bind(("127.0.0.1", R)); s.listen(4); keep.append(s)
+time.sleep(120)
+PY
+tcp=$!
+while [ ! -S "$t/agent.sock" ]; do sleep 0.1; done
+sleep 0.2
+cat > "$t/bin/zathura" <<EOF
+#!/usr/bin/python3
+import os, socket, sys
+f = sys.argv[-1]
+def can(fn):
+    try: return "yes" if fn() else "no"
+    except Exception: return "no"
+def tcp():
+    socket.create_connection(("127.0.0.1", $R), 1).close(); return True
+def unix(p):
+    s = socket.socket(socket.AF_UNIX); s.connect(p); return True
+def wr():
+    open(os.path.join(os.path.dirname(f), "planted"), "w").write("x"); return True
+r = [("home", can(lambda: open("$t/home/.ssh/canary").read())),
+     ("realhome", can(lambda: os.path.exists("$HOME/.ssh") or os.path.exists("$HOME/.password-store"))),
+     ("var", can(lambda: os.path.exists("/var/log") or os.path.exists("/run/user"))),
+     ("token", can(lambda: os.environ.get("SENTINEL_TOKEN"))),
+     ("tmpsock", can(lambda: unix("$t/agent.sock"))),
+     ("gnupg", can(lambda: unix("$t/run/gnupg/S.gpg-agent"))),
+     ("tcp", can(tcp)), ("write", can(wr)),
+     ("libps", can(lambda: os.path.getsize("/usr/lib/zathura/libps.so") > 0)),
+     ("pipewire", can(lambda: unix("$t/run/pipewire-0"))),
+     ("read", can(lambda: open(f, "rb").read(1))),
+     ("fd", "no" if sorted(int(x) for x in os.listdir("/proc/self/fd")) in ([0, 1, 2], [0, 1, 2, 3]) else "yes:" + ",".join(os.listdir("/proc/self/fd")))]
+sys.stderr.write(" ".join(k + ":" + v for k, v in r))
+sys.exit(1)
+EOF
+chmod +x "$t/bin/zathura"
+cp "$t/bin/zathura" "$t/bin/mpv"
+sb() {   # sb VIEWER-VAR FILE — a real web open with the probe viewer
+	env "$1=$t/bin/${2%%:*}" OPENTEST_BIND="$t/bin" HOME="$t/home" XDG_RUNTIME_DIR="$t/run" \
+		SENTINEL_TOKEN=s3cret "$OPEN" "$(enc "$u/${2#*:}")" </dev/null 7<"$t/a.txt" 2>&1
+}
+none='home:no realhome:no var:no token:no tmpsock:no gnupg:no tcp:no write:no libps:no'
+check sandbox-zathura "*failed: $none pipewire:no read:yes fd:no" "$(sb PDF_VIEWER zathura:doc.pdf)"
+check sandbox-mpv     "*failed: $none pipewire:yes read:yes fd:no" "$(sb MEDIA_PLAYER mpv:a.mp3)"
+check no-planted  "" "$(ls "$t"/tmp/dl.*/planted 2>/dev/null)"
+check sandbox-typed   "*failed: home:yes*tcp:yes write:yes*" "$(env PDF_VIEWER=$t/bin/zathura HOME=$t/home \
+	"$OPEN" "$u/doc.pdf" </dev/null 2>&1)"   # typed: no sandbox, the probe sees all
+kill $tcp 2>/dev/null
+
+# --- tmux-open: a failing command keeps its window (private tmux server) --------------
+TMUX_OPEN=${TMUX_OPEN:-$here/../contrib/tmux-open}
+mkdir -p "$t/shim"
+printf '#!/bin/sh\nexec %s -L opentest-%s "$@"\n' "$(command -v tmux)" "$$" > "$t/shim/tmux"
+chmod +x "$t/shim/tmux"
+T() { PATH=$t/shim:$PATH "$@"; }
+T tmux new-session -d -s main -x 120 -y 20
+T sh "$TMUX_OPEN" hold sh -c 'echo held; exit 4'
+T sh "$TMUX_OPEN" fine true
+sleep 1
+wins=$(T tmux list-windows -t =main -F '#{window_name}' | tr '\n' ' ')
+check tmux-hold    "*hold*" "$wins"
+check tmux-ok-gone "yes"    "$(case $wins in *fine*) echo no ;; *) echo yes ;; esac)"
+check tmux-note    "*exited 4*" "$(T tmux capture-pane -p -t =main:hold)"
+T tmux kill-server 2>/dev/null
+
+if [ -z "${FAST:-}" ]; then
+	s0=$(date +%s)
+	check silent  "client firefox http://127.0.0.1:$Q/a.txt" "$(o "http://127.0.0.1:$Q/a.txt")"
+	s1=$(date +%s)
+	check silent-time "1[0-4]" "$((s1 - s0))"
+	check stall   "client firefox $u/dl/stall"             "$(o "$u/dl/stall" | tail -n 1)"
+	s2=$(date +%s)
+	check stall-time  "2[0-4]" "$((s2 - s1))"
+fi
+
+printf '%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]

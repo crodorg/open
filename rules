@@ -1,0 +1,247 @@
+# open rules — plumb(6) style (see open(1)). Copy to ~/.config/open/rules and make it yours.
+#
+# A rule set is a run of lines up to a blank or comment line. The first set whose
+# patterns all match fires its action; no later set runs.
+# Pattern: OBJECT VERB ARG.  Action: plumb ACTION ARGS.  NAME=value: a literal
+# default (the environment wins), expanded where it is used.  'x' quotes, '' is a
+# quote, $NAME expands outside quotes and never splits into more words.
+
+BROWSER=firefox
+IMAGE_VIEWER=nsxiv
+PDF_VIEWER=zathura
+MEDIA_PLAYER=mpv
+TEXT_EDITOR=nvim
+FILE_MANAGER=nnn
+OFFICE_APP=libreoffice
+YTDL_SITES=
+OPEN_MAX_FETCH=268435456
+
+net='(https?|ftp)://.*'
+web='https?://.*'
+ytvideo='https?://[^/?#]*(/watch/?\?(.*&)?v=|/(shorts|live|embed|v)/|[bB][eE]/)[-_A-Za-z0-9]{11}([^-_A-Za-z0-9].*)?'
+twitchpage='https?://((www|m)\.)?twitch\.tv(/((directory|downloads|drops|friends|inventory|jobs|login|prime|search|settings|signup|store|subscriptions|turbo|wallet)([/?#].*)?)?)?([?#].*)?'
+pageext='(html?|xhtml|php|aspx?|jsp)?'
+filehint='.*[/?&=.](pdf|epub|download|downloads|dl|raw|files?|attach|attachments?|export)([/?&=#.].*)?'
+textmime='text/.*|application/(json|xml|x-shellscript|javascript|x-perl|toml|yaml|x-yaml)|inode/x-empty'
+streammime='audio/.*|video/.*|application/(ogg|vnd\.apple\.mpegurl|x-mpegurl|mpegurl)'
+streamext='mp3|m4a|aac|flac|ogg|opus|wav|mka|mp4|m4v|mkv|webm|avi|mov|mpeg|mpg|ts|m2ts|flv|m3u8|pls'
+officemime='application/(vnd\.oasis\.opendocument\..*|vnd\.openxmlformats-officedocument\..*|msword|vnd\.ms-.*|rtf)'
+archmime='application/(zip|x-7z-compressed|x-rar|vnd\.rar|x-tar|gzip|x-gzip|x-bzip2|x-xz|zstd|x-lz4)'
+webmime='text/.*|application/(json|xml|pdf|epub\+zip|ogg)|image/(png|jpeg|gif|webp|avif|bmp|svg\+xml|vnd\.djvu)|application/xhtml\+xml|audio/.*|video/.*'
+ipv4='((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+tlds='com|org|net|io|dev|co|me|tv|info|edu|gov|app|xyz|site|tech|cloud|pro|biz|ai|gg|cc|us|uk|de|fr|es|it|nl|be|at|ch|au|ca|jp|cn|ru|br|in|mx|se|no|fi|dk|pl|pt|ie|nz|kr|tw|id|ph|sg|th|vn|za|ng|ke|eg|il|ae|tr'
+
+# ── schemes ───────────────────────────────────────────────────────────────
+data matches 'magnet:.*'
+plumb run torrent add $data
+
+# $mailto: the address + only to/cc/bcc/subject/body/in-reply-to (C, fixed)
+data matches 'mailto:.*'
+plumb term aerc -I $mailto
+
+data matches 'data:.*'
+plumb client $BROWSER $data
+
+# ── network URLs ──────────────────────────────────────────────────────────
+# YouTube: a video → mpv, any other page → the browser
+data matches 'https?://[^/?#]*/embed/(videoseries|live_stream)([^-_A-Za-z0-9].*)?'
+host in youtube.com
+plumb client $BROWSER $data
+
+data matches $ytvideo
+host in youtube.com youtu.be
+plumb start $MEDIA_PLAYER $data
+
+data matches $web
+host in youtube.com youtu.be
+plumb client $BROWSER $data
+
+# Twitch: its own pages → the browser, the rest → the player below
+data matches $twitchpage
+host in twitch.tv
+plumb client $BROWSER $data
+
+# a video site, by host or a subdomain of it
+data matches $net
+host in twitch.tv soundcloud.com vimeo.com $YTDL_SITES
+plumb start $MEDIA_PLAYER $data
+
+# a plain page: no file extension, no word like /pdf/ or /download → the browser at once.
+# Every set below asks the server first, 0.2 to 5 s.
+data matches $web
+ext matches $pageext
+data !matches $filehint
+plumb client $BROWSER $data
+
+# no DNS, no connect, a timeout, a TLS failure: the browser shows why
+data matches $web
+probe matches '6|7|28|35'
+plumb client $BROWSER $data
+
+data matches $net
+ctype matches 'text/html|application/xhtml\+xml'
+plumb client $BROWSER $data
+
+data matches $net
+ext matches 'html?|xhtml'
+plumb client $BROWSER $data
+
+# a media URL streams to mpv; from a web link it is fetched and plays sandboxed
+data matches $net
+src !is web
+ctype matches $streammime
+plumb start $MEDIA_PLAYER $data
+
+data matches $net
+src !is web
+ext matches $streamext
+plumb start $MEDIA_PLAYER $data
+
+# an ISO, an installer: the browser's download, never tmpfs
+data matches $net
+clen gt $OPEN_MAX_FETCH
+plumb client $BROWSER $data
+
+# a page (or an SVG) from a HEAD-hostile site opens at its URL, never as a
+# file copy; open refuses to hand a web file to the browser
+data matches $net
+arg fetch $data
+mime matches 'text/html|application/xhtml\+xml|image/svg\+xml'
+plumb client $BROWSER $data
+
+# the download goes through the local rules; no handler there → next set
+data matches $net
+arg fetch $data
+plumb redo $file
+
+# a failed fetch, or nothing here opens it
+data matches $web
+plumb client $BROWSER $data
+
+# ── local files ───────────────────────────────────────────────────────────
+# A file fetched for a web link (open:): only the small viewers take it; the rest
+# (PostScript, office, archives, .torrent, playlists, unknown) → the browser.
+# open runs those viewers in bwrap (fixed C).
+# A comic must really be a zip/rar: zathura picks its plugin by content.
+src is web
+arg isfile $data
+ext matches 'cbz|cbr'
+mime !matches 'application/(zip|x-rar|vnd\.rar)'
+plumb none
+
+# web: anything else must be on the small-viewer list
+src is web
+arg isfile $data
+ext !matches 'cbz|cbr'
+mime !matches $webmime
+plumb none
+
+# web: playlists only point elsewhere
+src is web
+arg isfile $data
+mime matches '.*mpegurl|audio/x-scpls|application/xspf\+xml'
+plumb none
+
+arg isdir $data
+plumb term $FILE_MANAGER $dir
+
+# comics are plain zip/rar to file(1): the name decides
+arg isfile $data
+ext matches 'cbz|cbr|epub|djvu'
+plumb start $PDF_VIEWER $file
+
+arg isfile $data
+mime matches 'text/html|application/xhtml\+xml|image/svg\+xml'
+plumb client $BROWSER $file
+
+arg isfile $data
+mime is image/vnd.djvu
+plumb start $PDF_VIEWER $file
+
+arg isfile $data
+mime matches 'image/.*'
+plumb start $IMAGE_VIEWER $file
+
+arg isfile $data
+mime matches 'application/(pdf|postscript|epub\+zip|vnd\.comicbook\+zip|vnd\.comicbook-rar)'
+plumb start $PDF_VIEWER $file
+
+# mpv shows no window for audio: force one, so there is something to close
+arg isfile $data
+mime matches 'audio/.*'
+plumb start $MEDIA_PLAYER --force-window=immediate $file
+
+arg isfile $data
+mime matches $streammime
+plumb start $MEDIA_PLAYER $file
+
+arg isfile $data
+mime is application/x-bittorrent
+plumb run torrent add $file
+
+arg isfile $data
+ext is torrent
+plumb run torrent add $file
+
+# text: at the line when one came with it (file.c:42, below)
+arg isfile $data
+mime matches $textmime
+addr matches '[0-9]+'
+plumb term $TEXT_EDITOR +$addr -- $file
+
+arg isfile $data
+mime matches $textmime
+plumb term $TEXT_EDITOR -- $file
+
+arg isfile $data
+mime matches $officemime
+plumb start $OFFICE_APP $file
+
+arg isfile $data
+ext matches 'doc|docx|xls|xlsx|ods|odt|odp|ppt|pptx'
+plumb start $OFFICE_APP $file
+
+arg isfile $data
+mime matches $archmime
+plumb term archive-list $file
+
+arg isfile $data
+ext matches 'zip|7z|rar|tar|tgz|gz|bz2|xz|zst|lz4'
+plumb term archive-list $file
+
+# file.c:42:7 then file.c:42 (a compiler, grep): the file, at the line.
+# Two sets: in one regex leftmost-longest gives $1 = file.c:42 for file.c:42:7.
+data matches '(.+):([0-9]+):([0-9]+)'
+arg isfile $1
+attr add addr=$2
+plumb redo $file
+
+data matches '(.+):([0-9]+)'
+arg isfile $1
+attr add addr=$2
+plumb redo $file
+
+# ── bare hosts → https ───────────────────────────────────────────────────
+# host = the text before the first / and :, lowercased
+data !matches '[a-z]+://.*'
+data matches 'localhost(:[0-9]+)?(/.*)?'
+arg !exists $data
+plumb redo https://$data
+
+data !matches '[a-z]+://.*'
+host matches $ipv4
+data matches '[^ /]*(:[0-9]+)?(/.*)?'
+arg !exists $data
+plumb redo https://$data
+
+# name:port, the last label letters only: example.com:8080 (never file.c:12)
+data !matches '[a-z]+://.*'
+data matches '[^ /]*\.[A-Za-z][A-Za-z]+:[0-9]+(/.*)?'
+arg !exists $data
+plumb redo https://$data
+
+data !matches '[a-z]+://.*'
+data matches '[^ /.][^ ]*'
+host matches '.*\.('$tlds')'
+arg !exists $data
+plumb redo https://$data

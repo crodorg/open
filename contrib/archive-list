@@ -1,0 +1,18 @@
+#!/bin/sh
+# archive-list FILE — list an archive's contents (open's handler for archives).
+# Tries bsdtar, tar, unzip, 7z in turn until one reads it; into $PAGER on a
+# terminal. tar goes before unzip: unzip prints a header even when it fails.
+[ $# -eq 1 ] || { echo "usage: archive-list FILE" >&2; exit 2; }
+have() { command -v "$1" >/dev/null; }
+list() {
+	{ have bsdtar && bsdtar -tf "$1" 2>/dev/null; } ||
+	{ have tar && tar -tf "$1" 2>/dev/null; } ||
+	{ have unzip && unzip -l "$1" 2>/dev/null; } ||
+	{ have 7z && 7z l "$1"; } ||
+	{ echo "archive-list: cannot list $1" >&2; return 1; }
+}
+if [ -t 1 ]; then
+	list "$1" | ${PAGER:-less}
+else
+	list "$1"
+fi

@@ -1,0 +1,26 @@
+#!/bin/sh
+# tmux-open NAME CMD… — run CMD in a new window NAME of tmux session `main`, and
+# ring the bell of the st windows that show it: st sets the X urgency hint while it is
+# not focused. No `main` session yet: create it, add the window, attach a new terminal.
+s=main
+[ $# -ge 2 ] || { echo "usage: tmux-open NAME CMD…" >&2; exit 2; }
+name=$1; shift
+# A failing command would take its window along before anyone reads why: on a
+# nonzero exit, hold the window until Enter.
+set -- sh -c '"$@"; r=$?; [ "$r" -eq 0 ] && exit
+printf "\n[%s exited %s — Enter closes]" "$1" "$r"; read -r _' sh "$@"
+
+if tmux has-session -t "=$s" 2>/dev/null; then
+	# the caller (dwm, sbar, dmenu) holds the live session env; tmux's may predate this X
+	tmux new-window -t "=$s:" -n "$name" -c "$HOME" \
+		${DBUS_SESSION_BUS_ADDRESS:+-e "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"} \
+		${DISPLAY:+-e "DISPLAY=$DISPLAY"} -- "$@" || exit
+	tmux list-clients -t "=$s" -F '#{client_termname} #{client_tty}' 2>/dev/null |
+	while read -r term tty; do
+		case $term in st*) printf '\a' > "$tty" ;; esac   # st only
+	done
+else
+	tmux -u new-session -d -s "$s" -c "$HOME" &&
+	tmux new-window -t "=$s:" -n "$name" -c "$HOME" -- "$@" &&
+	setsid -f "${TERMINAL:-st}" -e tmux -u attach -t "=$s" >/dev/null 2>&1
+fi

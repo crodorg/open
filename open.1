@@ -1,0 +1,345 @@
+.TH OPEN 1 open\-VERSION
+.SH NAME
+open \- open files, URLs, magnet and mailto links through a rules file
+.SH SYNOPSIS
+.B open
+.RB [ \-n ]
+.RB [ \-v ]
+.RB [ \-d
+.IR dir ]
+.RB [ \-c | \-p ]
+.RI [ target ]
+.br
+.B open
+.RB [ \-n ]
+.B \-g
+.RI [ dir | file ]
+.SH DESCRIPTION
+.B open
+takes one target and hands it to a program. The target is the argument, else
+the first line of standard input (when it is not a terminal), else the
+clipboard, then the primary selection.
+.B open
+reads its dispatch table from a rules file in the style of the Plan 9
+.BR plumb (6)
+language: the first rule set whose patterns all match fires its action.
+.PP
+Before the rules see it, the target is cleaned: the first non-blank line,
+a trailing CR dropped, matching quotes stripped. A target without a scheme
+loses its
+.B \e\~
+and
+.B \e\e
+escapes and gets
+.B ~
+expanded. A scheme
+.RB ( x:// ,
+.BR magnet: ,
+.BR mailto: ,
+.BR open: ,
+.BR data: )
+is lowercased. A
+.B file://
+URL becomes its %\-decoded path; its host must be empty,
+.B localhost
+or this host.
+.SH OPTIONS
+.TP
+.B \-n
+Dry run: print the action and its argv, launch nothing. A URL is still
+probed and fetched: the decision needs it.
+.TP
+.B \-v
+Print
+.BI rules: line
+of each rule set that fires to standard error, and the
+.BR bwrap (1)
+argv of a sandboxed launch.
+.TP
+.BI \-d " dir"
+The working directory a relative target is joined to (default: the current
+one).
+.TP
+.B \-c
+Read the clipboard first (the default).
+.TP
+.B \-p
+Read the primary selection first.
+.TP
+.B \-g
+Open
+.I dir
+(or the directory of
+.IR file ,
+default the current one) in
+.B $FILE_MANAGER_GUI
+(default pcmanfm). No rules.
+.SH RULES
+The file is
+.BR $OPEN_RULES ,
+else
+.BR ${XDG_CONFIG_HOME:\-~/.config}/open/rules .
+A line is a comment
+.RB ( # ),
+blank, an assignment
+.IB NAME = value ,
+a pattern
+.I "object verb arg"
+or an action
+.BI "plumb " "action arg ..."
+\&. A rule set is a run of patterns ended by one action; it ends at a blank or
+comment line.
+.PP
+Words split on blanks.
+.BR '...'
+quotes, and
+.B ''
+inside quotes is a quote. Quoted and bare parts join into one word.
+.BI $ NAME
+and
+.BR $0 \- $9
+expand in bare parts only, and an expansion never splits into more words.
+An assignment stores its value literally; it expands where it is used, and
+the environment wins over it. A
+.BI $ NAME
+looks up, in order: the captures
+.BR $0 \- $9 ,
+.B $file
+and
+.BR $dir ;
+the fields
+.BR data ,
+.B wdir
+and
+.BR src ;
+the attributes; the environment; the assignments. An unset name in an action
+is an error.
+.SS Objects
+.BR data ,
+.BR wdir ,
+.B src
+.RB ( web
+for an
+.B open:
+link, else
+.BR open ),
+.B arg
+(the expanded argument itself), or an attribute. An unset attribute is the
+empty string. Computed attributes, each found once per message:
+.TP
+.B host
+A URL's host, lowercased; else the text before the first
+.B /
+and then
+.BR : .
+.TP
+.B ext
+The lowercased extension of the last path segment (of a URL: its path only).
+.TP
+.B mime
+.B file \-bL \-\-mime\-type
+of
+.BR $file ,
+else of
+.B data
+when it names a file.
+.TP
+.BR probe ", " ctype ", " clen
+One HEAD request for an http(s)
+.BR data :
+the libcurl result code (the numbers of
+.BR curl (1)'s
+exit status), the content type (lowercased, no parameters), and the length
+(0 when unknown).
+.TP
+.B mailto
+The filtered
+.B mailto:
+URI: the address, and only the
+.BR to ,
+.BR cc ,
+.BR bcc ,
+.BR subject ,
+.B body
+and
+.B in\-reply\-to
+pairs, byte for byte. A line break in the address or any of them but
+.B body
+is an error.
+.PP
+.B attr add
+.IB NAME = value
+adds an attribute (such as
+.BR addr ).
+.SS Verbs
+A
+.B !
+before a verb negates it (not
+.B fetch
+or
+.BR add );
+a negated verb sets nothing.
+.TP
+.B is
+The object equals the argument.
+.TP
+.B matches
+The object matches the POSIX extended regex as a whole. Sets
+.BR $0 \- $9 .
+.TP
+.BR isfile ", " isdir ", " exists
+The argument, joined to
+.B wdir
+and cleaned, is a file (not a directory), a directory, or either. Sets
+.B $file
+or
+.BR $dir .
+.TP
+.B in
+The object equals a word of the argument, or ends in
+.BI . word\fR.
+.TP
+.B gt
+Both are integers and the object is greater.
+.TP
+.B fetch
+Download the argument (once per message); sets
+.BR $file .
+.TP
+.B add
+See above; object
+.BR attr .
+.SS Actions
+Each takes an exact argv; no rule hands text to a shell.
+.TP
+.B start
+Detach the program (stdin and stdout
+.BR /dev/null ).
+Wait 0.5 s: when it fails in that time, its first 300 stderr bytes go into the
+error note.
+A failure in the 2 minutes after that still sends the note;
+.B open
+exited 0 by then.
+.TP
+.B client
+As
+.BR start ,
+but when a process of that name runs as us, take its D\-Bus, display and
+runtime env and skip the wait: the browser opens the URL over its remote.
+.TP
+.B term
+Run in place when
+.B open
+owns its terminal, else in a new window of tmux session
+.B main
+.RB ( tmux\-open ).
+.TP
+.B run
+Run in the foreground; its exit status is
+.BR open 's.
+.TP
+.B redo
+A fresh message with this data (wdir, src and added attributes kept); the
+rules run again from the top, at most 4 deep. When no set fires there, this
+set fails and matching goes on below.
+.TP
+.B none
+End this message as if no set fired.
+.PP
+When no set fires,
+.B open
+fails: no handler for the MIME type when the data names a file, else not
+found. Every error exits 1 and sends a note with
+.BR $NOTIFY_CMD .
+.SH WEB LINKS
+An
+.BI open: URL
+link comes from a web page. Fixed in C, no rule can change it:
+.IP \(bu 2
+The URL must be http(s), magnet or mailto, with no control byte, encoded or
+raw. Its host must resolve to public addresses only, and libcurl checks the
+address of every connection it opens (redirects too): private, loopback,
+link\-local, CGNAT, multicast and the IPv6 forms that embed
+them are refused.
+.B OPEN_WEB_ALLOW
+lists CIDR ranges that count as public.
+.IP \(bu
+A downloaded file opens only in a small viewer (text, PDF, EPUB, images,
+audio, video, real CBZ/CBR); the rules send the rest to the browser.
+.IP \(bu
+That viewer runs in
+.BR bwrap (1):
+no network, a tmpfs over
+.B /tmp
+and
+.BR $HOME ,
+no
+.BR /run ,
+.B /var
+or
+.BR /home ,
+the download dir read\-only, a clean environment, sound sockets for mpv only
+.RB ( config.h ).
+Without bwrap, or for a terminal app while TIOCSTI is on, open refuses.
+.PP
+Limit: X11 cannot be isolated. A viewer that is taken over still sees the X
+server: other windows' keys and pixels, synthetic input. The sandbox blocks
+file theft, persistence and network use, not an X keylogger.
+.SH DOWNLOADS
+Each fetch gets a fresh
+.B dl.XXXXXX
+in
+.B $OPENER_TMPDIR
+(default
+.BR /tmp/opener\-$USER ,
+a 0700 directory of ours or open refuses). The file takes the
+Content\-Disposition filename, else the URL's last path segment, %\-decoded;
+a name with
+.BR / ,
+a control byte, or a leading
+.B .
+or
+.B \-
+stays
+.BR payload .
+No proxy, no
+.BR ~/.curlrc ,
+no URL globbing; at most
+.B $OPEN_MAX_FETCH
+bytes. Unused download dirs go at exit, used ones after 24 hours.
+.SH ENVIRONMENT
+.BR OPEN_RULES ,
+.BR OPENER_TMPDIR ,
+.BR OPEN_MAX_FETCH ,
+.BR OPEN_WEB_ALLOW ,
+.B FILE_MANAGER_GUI
+as above.
+.B CLIP_CMD
+(default xclip) reads the selections,
+.B NOTIFY_CMD
+(default notify\-send) sends notes. The rules read
+.BR BROWSER ,
+.BR PDF_VIEWER ,
+.BR IMAGE_VIEWER ,
+.BR MEDIA_PLAYER ,
+.BR TEXT_EDITOR ,
+.BR FILE_MANAGER ,
+.BR OFFICE_APP ,
+.BR YTDL_SITES .
+Without
+.BR DISPLAY ,
+open takes it from tmux's session env, else the first X socket.
+.SH EXAMPLES
+.EX
+# a file.c:42 from a compiler: the file, at the line
+data matches '(.+):([0-9]+)'
+arg isfile $1
+attr add addr=$2
+plumb redo $file
+.EE
+.SH SEE ALSO
+.BR plumb (6),
+.BR bwrap (1),
+.BR tmux\-open ,
+.BR archive\-list ,
+.BR torrent

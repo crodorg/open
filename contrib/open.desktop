@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=open
+Comment=open: the one handler (files by MIME type, magnets, mailto, open: links)
+Exec=open %u
+NoDisplay=true
+Terminal=false
+MimeType=x-scheme-handler/magnet;application/x-bittorrent;x-scheme-handler/mailto;text/plain;application/pdf;image/png;image/avif;image/svg+xml;image/webp;x-scheme-handler/open;
