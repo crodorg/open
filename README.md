@@ -1,18 +1,72 @@
 # open
 
-**One command that opens anything, by rules you can read.** A file, a link, a magnet,
-an address, `file.c:42` from a compiler error, or whatever is in the clipboard. Links
-from web pages open in a sandbox.
+**On a Mac you type `open` and the thing opens.** You do not think about which program.
+It is one of the best commands Apple ships, and I wanted it on Linux.
+
+Then I wanted more from it. This `open` also takes `main.c:42` from a compiler error, a
+magnet link, a mail address, or nothing at all: then it opens what you just copied.
 
 ![open -n shows what it would do for ten different things](open.png)
 
-It is one C file and one rules file, in the spirit of the
-[plumber](https://9fans.github.io/plan9port/man/man7/plumb.html) of Plan 9.
+## How I use it
 
-## Why not xdg-open
+**In the terminal**, for everything:
 
-`xdg-open` looks up one program per file type in a database that every program you install
-may write to. `open` runs down a text file of yours, and the first rule that fits wins:
+    open thesis.pdf
+    open .                      # the file manager, here
+    open main.c:42              # the editor, on line 42
+    open lwn.net
+    ls -t | head -1 | open      # the newest file in this directory
+
+**From one key.** This is the one I would miss most. Alt+o runs `open` with no argument, and
+it opens whatever is in the clipboard. Copy a link in a chat, a path from a log, an
+address from a page: Alt+o. I do not look for the right window first.
+
+**From everywhere else.** My file manager, my mail and my terminal do not each have a list
+of programs. They all call `open`:
+
+| Where | What I do | How |
+|---|---|---|
+| dwm | Alt+o: what I copied | `{ MODKEY, XK_o, spawn, SHCMD("open") },` |
+| nnn | Enter on a file | `export NNN_OPENER=open NNN_OPTS=c` |
+| aerc | a link or an attachment | `*/*=open {}` under `[openers]` in `aerc.conf` |
+| tmux | click a link | see below |
+| Firefox | a magnet or a mail address | `open.desktop`, see Install |
+
+Not on dwm? Any window manager can bind a key to `open`. In i3 it is `bindsym $mod+o exec open`.
+
+    # tmux.conf: a click on a hyperlink opens it, any other click is a normal click
+    bind -n MouseDown1Pane {
+        if -F '#{!=:#{mouse_hyperlink},}' {
+            run-shell -b 'open #{q:mouse_hyperlink} >/dev/null 2>&1'
+        } {
+            select-pane -t =
+            send-keys -M
+        }
+    }
+
+That is the point of it. The day I change my PDF viewer, I change one line, and the
+terminal, the key, the mail and the browser all follow.
+
+## Next to Apple's
+
+| | Apple's `open` | this one |
+|---|---|---|
+| `open file`, `open .`, `open URL` | yes | yes |
+| `open` alone | prints the usage | opens the clipboard |
+| `open main.c:42` | looks for a file of that name | the editor, on line 42 |
+| a link to a PDF | the browser | your PDF viewer |
+| who decides | the system, one app per type | a text file of yours |
+| what would it do? | try it | `open -n THING` |
+| `open -a App file` | yes | no: type `App file` |
+| `open -R file`, show it in the Finder | yes | `open -g file` opens its folder |
+
+## You decide, in a text file
+
+Linux has `xdg-open`. It asks a database which program goes with a type, and every program
+you install may write to that database. One day your images open in something you never chose.
+
+`open` reads one file, from the top, and the first rule that fits wins:
 
 ```
 # a PDF, a comic, a book
@@ -28,15 +82,25 @@ plumb redo $file
 ```
 
 A rule can look at the name, the content type, the host, the size, or what a server says.
-`open -n THING` tells you what would happen, and `open -v` which line of the rules did it.
+So "YouTube goes to mpv, not to the browser" is a rule, and it comes with the file.
+The idea is from the [plumber](https://9fans.github.io/plan9port/man/man7/plumb.html) of Plan 9.
 
-- **Exact arguments.** No rule hands text to a shell. A file named `$(rm -rf ~).pdf` is just a name.
-- **Fast.** A file takes about 10 ms and a web page 3 ms on my laptop. `open` asks a server
-  only when a link looks like a file: then a PDF opens in your PDF viewer, not in a browser tab.
+When something opens in the wrong place, `open -n THING` says what it would do, and
+`open -v` says which line of the rules did it.
+
+## Small things that matter every day
+
+It began as a shell script. At 870 lines I gave up and wrote it in C. What I learned on the way
+is in there:
+
 - **It tells you when it fails.** If the program dies at the start, or within two minutes,
-  you get a note with its error, not silence.
-- **It knows where it is.** From a terminal the editor starts right there; from a menu or a
-  browser it gets a new tmux window.
+  you get a note with its error. You do not sit there and wonder if you pressed the key.
+- **It knows where it is.** From a terminal the editor starts right there. From a key or a
+  browser there is no terminal, so it gets a new tmux window.
+- **It is fast.** A file takes about 10 ms and a web page 3 ms on my laptop. It asks a server
+  only when a link looks like a file.
+- **A name is only a name.** No rule hands text to a shell. A file called `$(rm -rf ~).pdf`
+  is a PDF with a stupid name.
 
 ## Links from web pages
 
@@ -74,7 +138,8 @@ To let other programs use it:
 
     cp contrib/open.desktop ~/.local/share/applications/
     update-desktop-database ~/.local/share/applications
-    xdg-mime default open.desktop x-scheme-handler/open x-scheme-handler/magnet application/pdf
+    xdg-mime default open.desktop x-scheme-handler/open x-scheme-handler/magnet \
+        x-scheme-handler/mailto application/pdf
 
 `man open` has the whole rules language.
 
